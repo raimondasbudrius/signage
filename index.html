@@ -280,11 +280,44 @@
         iframe.src = src;
     }
 
+    function buildSlidesUrl(rawValue) {
+        const value = String(rawValue || '').trim() || DEFAULT_SETTINGS.google_slides_id;
+        const embedParams = 'start=true&loop=true&delayms=10000';
+
+        if (/^https?:\/\//i.test(value)) {
+            try {
+                const url = new URL(value);
+                const published = url.pathname.match(/\/presentation\/d\/e\/([^/]+)/);
+                if (published) {
+                    return `https://docs.google.com/presentation/d/e/${published[1]}/embed?${embedParams}`;
+                }
+                const regular = url.pathname.match(/\/presentation\/d\/([^/]+)/);
+                if (regular) {
+                    return `https://docs.google.com/presentation/d/${regular[1]}/embed?${embedParams}`;
+                }
+            } catch (e) { /* fall through to use value as-is */ }
+            // Already an embed URL or a custom URL
+            return value;
+        }
+
+        if (value.startsWith('2PACX-')) {
+            // Published presentation ID – use /embed (not /pub, which sets X-Frame-Options: SAMEORIGIN)
+            return `https://docs.google.com/presentation/d/e/${value}/embed?${embedParams}`;
+        }
+        // Regular presentation ID
+        return `https://docs.google.com/presentation/d/${value}/embed?${embedParams}`;
+    }
+
     // ─── Load Config from localStorage ───
     function loadConfig() {
         try {
             const settings = getSettings();
             const schedule = getSchedule().filter(e => e.enabled);
+
+            const rawTransition = parseInt(settings.transition_seconds, 10);
+            const transitionSeconds = Number.isFinite(rawTransition)
+                ? Math.min(30, Math.max(1, rawTransition))
+                : 5;
 
             config = {
                 school_name: settings.school_name || DEFAULT_SETTINGS.school_name,
@@ -292,26 +325,19 @@
                 google_slides_id: settings.google_slides_id || DEFAULT_SETTINGS.google_slides_id,
                 facebook_page_id: settings.facebook_page_id || DEFAULT_SETTINGS.facebook_page_id,
                 facebook_post_limit: settings.facebook_post_limit || DEFAULT_SETTINGS.facebook_post_limit,
-                transition_seconds: parseInt(settings.transition_seconds || '5'),
+                transition_seconds: transitionSeconds,
                 schedule: schedule
             };
 
             document.getElementById('schoolName').textContent = config.school_name;
+            document.querySelectorAll('.source-container').forEach(el => {
+                el.style.transitionDuration = config.transition_seconds + 's';
+            });
 
             // Preload iframes
             const tvUrl = config.tvarkarastis_url;
-            // Support both regular presentation IDs and published presentation URLs/IDs
-            const slidesId = config.google_slides_id;
-            if (slidesId.startsWith('http')) {
-                // Full URL provided, use it directly
-                slidesUrl = slidesId;
-            } else if (slidesId.startsWith('2PACX-')) {
-                // Published presentation ID – use /embed (not /pub, which sets X-Frame-Options: SAMEORIGIN)
-                slidesUrl = `https://docs.google.com/presentation/d/e/${slidesId}/embed?start=true&loop=true&delayms=10000`;
-            } else {
-                // Regular presentation ID
-                slidesUrl = `https://docs.google.com/presentation/d/${slidesId}/embed?start=true&loop=true&delayms=10000`;
-            }
+            // Support regular presentation IDs/URLs and published presentation IDs/URLs
+            slidesUrl = buildSlidesUrl(config.google_slides_id);
 
             // Facebook slideshow page URL - use absolute path for GitHub Pages
             const fbPageId = config.facebook_page_id || 'Mokykla.Moletai';
