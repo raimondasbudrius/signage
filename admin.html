@@ -419,8 +419,9 @@
         <button class="btn btn-primary" style="width:100%;margin-top:16px;justify-content:center;" onclick="doLogin()">
             Prisijungti
         </button>
-        <p style="margin-top:16px;font-size:0.75rem;color:#94a3b8;">
-            Statinė versija – slaptažodis: <code>admin123</code>
+        <p style="margin-top:16px;font-size:0.75rem;color:#94a3b8;line-height:1.5;">
+            Pastaba: tai tik vietinė užrakta (statinis puslapis). Ji neužtikrina realios
+            apsaugos – nustatymus galima pasiekti per naršyklės saugyklą.
         </p>
     </div>
 </div>
@@ -442,7 +443,8 @@
             <p>
                 <strong>Statinė versija (GitHub Pages):</strong> Nustatymai saugomi šio naršyklės <code>localStorage</code>.
                 Pakeitimai galioja tik šiame įrenginyje/naršyklėje. Jei atidarysite ekraną kitame įrenginyje,
-                reikės nustatymus sukonfigūruoti iš naujo. Facebook įrašai gaunami per fetchrss.com RSS kanalą.
+                reikės nustatymus sukonfigūruoti iš naujo. Prisijungimas yra tik vietinė užrakta, o ne tikra
+                autentifikacija. Facebook įrašai gaunami per fetchrss.com RSS kanalą.
             </p>
         </div>
 
@@ -489,7 +491,7 @@
                     </div>
                     <div class="field-group full-width">
                         <label>Google Slides ID (iš URL)</label>
-                        <input type="text" id="set-google_slides_id" placeholder="1HAUtKaTAkO0XrB7OR2e8lEbvcXf_MZYpQgOy-jt0ls8">
+                        <input type="text" id="set-google_slides_id" placeholder="2PACX-1vQJp88eC9zQQGG_6XGfhvz5g5h9BwKuzdRAOi5ntp93DAdeICS-F3DLB9O0zjZSOgqr6rg3SmBn6zN9">
                     </div>
                     <div class="field-group">
                         <label>Facebook puslapio ID</label>
@@ -543,6 +545,7 @@
 <!-- Toast -->
 <div class="toast" id="toast"></div>
 
+<script src="defaults.js"></script>
 <script>
 (function() {
     'use strict';
@@ -554,23 +557,12 @@
         auth: 'signage_admin_auth'
     };
 
+    // Local-only screen lock for a static page – NOT real authentication.
+    // Anyone with access to this file or browser storage can bypass it.
     const ADMIN_PASSWORD = 'admin123';
 
-    const DEFAULT_SETTINGS = {
-        tvarkarastis_url: 'https://raimondasbudrius.github.io/tvarkarastis/',
-        google_slides_id: '1HAUtKaTAkO0XrB7OR2e8lEbvcXf_MZYpQgOy-jt0ls8',
-        facebook_page_id: 'Mokykla.Moletai',
-        facebook_access_token: '',
-        facebook_post_limit: '5',
-        school_name: 'Molėtų progimnazija',
-        transition_seconds: '5'
-    };
-
-    const DEFAULT_SCHEDULE = [
-        { id: 1, name: 'Tvarkaraštis', source_type: 'tvarkarastis', start_time: '07:00', end_time: '17:00', duration_seconds: 60, days: '1,2,3,4,5', enabled: 1, sort_order: 1 },
-        { id: 2, name: 'Google skaidrės', source_type: 'slides', start_time: '07:00', end_time: '17:00', duration_seconds: 60, days: '1,2,3,4,5', enabled: 1, sort_order: 2 },
-        { id: 3, name: 'Facebook naujienos', source_type: 'facebook', start_time: '07:00', end_time: '17:00', duration_seconds: 60, days: '1,2,3,4,5', enabled: 1, sort_order: 3 }
-    ];
+    const DEFAULT_SETTINGS = window.SIGNAGE_DEFAULTS.settings;
+    const DEFAULT_SCHEDULE = window.SIGNAGE_DEFAULTS.schedule;
 
     let scheduleData = [];
 
@@ -582,13 +574,24 @@
 
     const DAY_LABELS = ['Sek', 'Pr', 'An', 'Tr', 'Kt', 'Pn', 'Št'];
 
+    const MIN_DURATION_SECONDS = 10;
+    const MAX_DURATION_SECONDS = 600;
+    const FALLBACK_DURATION_SECONDS = 60;
+
+    function sanitizeDuration(value, fallback = FALLBACK_DURATION_SECONDS) {
+        if (value === null || value === undefined || String(value).trim() === '') return fallback;
+        const n = Number(value);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(MAX_DURATION_SECONDS, Math.max(MIN_DURATION_SECONDS, Math.round(n)));
+    }
+
     // ─── Storage Functions ───
     function getSettings() {
         try {
             const raw = localStorage.getItem(STORAGE_KEYS.settings);
             if (raw) return JSON.parse(raw);
         } catch (e) { console.warn('Settings parse error:', e); }
-        return { ...DEFAULT_SETTINGS };
+        return window.SIGNAGE_DEFAULTS.cloneSettings();
     }
 
     function saveSettingsToStorage(settings) {
@@ -600,7 +603,7 @@
             const raw = localStorage.getItem(STORAGE_KEYS.schedule);
             if (raw) return JSON.parse(raw);
         } catch (e) { console.warn('Schedule parse error:', e); }
-        return DEFAULT_SCHEDULE.map(e => ({ ...e }));
+        return window.SIGNAGE_DEFAULTS.cloneSchedule();
     }
 
     function saveScheduleToStorage(entries) {
@@ -658,7 +661,10 @@
 
     // ─── Schedule ───
     function loadSchedule() {
-        scheduleData = getScheduleFromStorage();
+        scheduleData = getScheduleFromStorage().map(entry => ({
+            ...entry,
+            duration_seconds: sanitizeDuration(entry.duration_seconds, FALLBACK_DURATION_SECONDS)
+        }));
         renderSchedule();
     }
 
@@ -689,15 +695,15 @@
                     </div>
                     <div class="field-group">
                         <label>Nuo</label>
-                        <input type="time" value="${entry.start_time}" onchange="updateEntry(${index}, 'start_time', this.value)">
+                        <input type="time" value="${esc(entry.start_time)}" onchange="updateEntry(${index}, 'start_time', this.value)">
                     </div>
                     <div class="field-group">
                         <label>Iki</label>
-                        <input type="time" value="${entry.end_time}" onchange="updateEntry(${index}, 'end_time', this.value)">
+                        <input type="time" value="${esc(entry.end_time)}" onchange="updateEntry(${index}, 'end_time', this.value)">
                     </div>
                     <div class="field-group">
                         <label>Rodymo trukmė (sek.)</label>
-                        <input type="number" min="10" max="600" value="${entry.duration_seconds}" onchange="updateEntry(${index}, 'duration_seconds', parseInt(this.value))">
+                        <input type="number" min="10" max="600" value="${esc(entry.duration_seconds)}" onchange="updateEntry(${index}, 'duration_seconds', parseInt(this.value))">
                     </div>
                     <div class="field-group">
                         <label>Dienos</label>
@@ -728,6 +734,12 @@
     }
 
     window.updateEntry = function(index, field, value) {
+        if (field === 'duration_seconds') {
+            const current = sanitizeDuration(scheduleData[index].duration_seconds, FALLBACK_DURATION_SECONDS);
+            scheduleData[index].duration_seconds = sanitizeDuration(value, current);
+            renderSchedule();
+            return;
+        }
         scheduleData[index][field] = value;
         if (field === 'enabled') {
             scheduleData[index][field] = value ? 1 : 0;
@@ -776,7 +788,11 @@
 
     window.saveSchedule = function() {
         try {
+            scheduleData.forEach(entry => {
+                entry.duration_seconds = sanitizeDuration(entry.duration_seconds, FALLBACK_DURATION_SECONDS);
+            });
             saveScheduleToStorage(scheduleData);
+            renderSchedule();
             showToast('✅ Tvarkaraštis išsaugotas!', 'success');
         } catch (err) {
             showToast('Klaida: ' + err.message, 'error');
@@ -809,8 +825,8 @@
 
     window.resetToDefaults = function() {
         if (confirm('Ar tikrai norite atstatyti visus nustatymus į numatytuosius?')) {
-            saveSettingsToStorage({ ...DEFAULT_SETTINGS });
-            saveScheduleToStorage(DEFAULT_SCHEDULE.map(e => ({ ...e })));
+            saveSettingsToStorage(window.SIGNAGE_DEFAULTS.cloneSettings());
+            saveScheduleToStorage(window.SIGNAGE_DEFAULTS.cloneSchedule());
             loadSchedule();
             loadSettings();
             showToast('🔄 Nustatymai atstatyti!', 'success');
@@ -826,9 +842,12 @@
     }
 
     function esc(str) {
-        const div = document.createElement('div');
-        div.textContent = str || '';
-        return div.innerHTML;
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     // ─── Init ───

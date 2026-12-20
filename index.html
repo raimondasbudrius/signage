@@ -209,6 +209,7 @@
     <!-- Source Dots -->
     <div class="source-dots" id="sourceDots"></div>
 
+<script src="defaults.js"></script>
 <script>
 (function() {
     'use strict';
@@ -219,28 +220,15 @@
         settings: 'signage_settings'
     };
 
-    const DEFAULT_SETTINGS = {
-        tvarkarastis_url: 'https://raimondasbudrius.github.io/tvarkarastis/',
-        google_slides_id: '2PACX-1vQJp88eC9zQQGG_6XGfhvz5g5h9BwKuzdRAOi5ntp93DAdeICS-F3DLB9O0zjZSOgqr6rg3SmBn6zN9',
-        facebook_page_id: 'Mokykla.Moletai',
-        facebook_access_token: '',
-        facebook_post_limit: '5',
-        school_name: 'Molėtų progimnazija',
-        transition_seconds: '5'
-    };
-
-    const DEFAULT_SCHEDULE = [
-        { id: 1, name: 'Tvarkaraštis', source_type: 'tvarkarastis', start_time: '07:00', end_time: '17:00', duration_seconds: 120, days: '1,2,3,4,5', enabled: 1, sort_order: 1 },
-        { id: 2, name: 'Google skaidrės', source_type: 'slides', start_time: '07:00', end_time: '17:00', duration_seconds: 120, days: '1,2,3,4,5', enabled: 1, sort_order: 2 },
-        { id: 3, name: 'Facebook naujienos', source_type: 'facebook', start_time: '07:00', end_time: '17:00', duration_seconds: 120, days: '1,2,3,4,5', enabled: 1, sort_order: 3 }
-    ];
+    const DEFAULT_SETTINGS = window.SIGNAGE_DEFAULTS.settings;
+    const DEFAULT_SCHEDULE = window.SIGNAGE_DEFAULTS.schedule;
 
     function getSettings() {
         try {
             const raw = localStorage.getItem(STORAGE_KEYS.settings);
             if (raw) return JSON.parse(raw);
         } catch (e) { console.warn('Settings parse error:', e); }
-        return { ...DEFAULT_SETTINGS };
+        return window.SIGNAGE_DEFAULTS.cloneSettings();
     }
 
     function getSchedule() {
@@ -248,7 +236,7 @@
             const raw = localStorage.getItem(STORAGE_KEYS.schedule);
             if (raw) return JSON.parse(raw);
         } catch (e) { console.warn('Schedule parse error:', e); }
-        return [...DEFAULT_SCHEDULE];
+        return window.SIGNAGE_DEFAULTS.cloneSchedule();
     }
 
     // ─── State ───
@@ -354,6 +342,21 @@
         }
     }
 
+    // Include every editable field so admin changes to an already-active
+    // entry (duration, name, source type, time window…) are picked up too.
+    function scheduleEntrySignature(entry) {
+        return [
+            entry.id,
+            entry.name,
+            entry.source_type,
+            entry.start_time,
+            entry.end_time,
+            entry.duration_seconds,
+            entry.days,
+            entry.sort_order
+        ].map(value => String(value == null ? '' : value)).join('\u001f');
+    }
+
     // ─── Build Active Sources for Current Time ───
     function buildActiveSources() {
         if (!config) return;
@@ -378,21 +381,34 @@
         // Sort by sort_order
         matching.sort((a, b) => a.sort_order - b.sort_order);
 
-        // Check if the active set changed
-        const newKey = matching.map(m => m.id).join(',');
-        const oldKey = activeSources === null ? null : activeSources.map(m => m.id).join(',');
+        // Check if the active set or any active entry's settings changed
+        const newKey = matching.map(scheduleEntrySignature).join('\u001e');
+        const oldKey = activeSources === null
+            ? null
+            : activeSources.map(scheduleEntrySignature).join('\u001e');
 
-        if (newKey !== oldKey) {
-            activeSources = matching;
-            currentSourceIndex = -1;
-            buildDots();
+        if (newKey === oldKey) return;
 
-            if (activeSources.length > 0) {
-                hideIdle();
-                advanceSource();
+        const newIds = matching.map(m => m.id).join(',');
+        const oldIds = activeSources === null ? null : activeSources.map(m => m.id).join(',');
+        const sameSourceOrder = matching.length > 0 && newIds === oldIds;
+
+        activeSources = matching;
+        buildDots();
+
+        if (activeSources.length > 0) {
+            hideIdle();
+            if (sameSourceOrder && currentSourceIndex >= 0 && currentSourceIndex < activeSources.length) {
+                // Same sources in the same order – apply updated settings to
+                // the current source without jumping back to the first one.
+                showSourceAt(currentSourceIndex);
             } else {
-                showIdle();
+                currentSourceIndex = -1;
+                advanceSource();
             }
+        } else {
+            currentSourceIndex = -1;
+            showIdle();
         }
     }
 
@@ -467,8 +483,12 @@
         document.getElementById('sourceLabel').textContent = entry.name;
         updateDots();
 
-        // Progress bar
-        progressDuration = entry.duration_seconds * 1000;
+        // Progress bar (guard against 0 / negative / NaN durations from storage)
+        const rawDuration = Number(entry.duration_seconds);
+        const durationSeconds = Number.isFinite(rawDuration) && rawDuration > 0
+            ? Math.max(1, rawDuration)
+            : 60;
+        progressDuration = durationSeconds * 1000;
         progressStart = Date.now();
         clearInterval(progressTimer);
         progressTimer = setInterval(updateProgress, 200);
