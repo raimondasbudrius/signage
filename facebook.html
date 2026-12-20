@@ -378,10 +378,16 @@
     'use strict';
 
     // ─── Config from URL params ───
+    function parseClampedInt(raw, fallback, min, max) {
+        const n = parseInt(raw, 10);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+    }
+
     const params = new URLSearchParams(window.location.search);
     const PAGE_ID = params.get('page') || 'Mokykla.Moletai';
-    const POST_LIMIT = Math.min(parseInt(params.get('limit')) || 5, 10);
-    const POST_DELAY = (parseInt(params.get('delay')) || 15) * 1000;
+    const POST_LIMIT = parseClampedInt(params.get('limit'), 5, 1, 10);
+    const POST_DELAY = parseClampedInt(params.get('delay'), 15, 5, 600) * 1000;
     const IMAGE_DELAY = 5000;
     const EMBED_MODE = params.get('embed') === '1';
 
@@ -468,7 +474,7 @@
         }).filter(p => p.title || p.text || p.images.length > 0);
     }
 
-    const FEED_STRATEGIES = [
+    const LIVE_FEED_STRATEGIES = [
         { name: 'tiesiogiai', run: () => fetchText(RSS_FEED_URL, 10000).then(xmlToPosts) },
         {
             name: 'allorigins (get)',
@@ -501,13 +507,14 @@
             name: 'codetabs',
             run: () => fetchText(
                 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(RSS_FEED_URL), 12000).then(xmlToPosts)
-        },
-        {
-            // Statiška feed kopija šiame pačiame repo (GitHub Pages) – CORS neegzistuoja
-            name: 'vietinis feed-cache.xml',
-            run: () => fetchText('feed-cache.xml?ts=' + Date.now(), 8000).then(xmlToPosts)
         }
     ];
+
+    const LOCAL_FEED_STRATEGY = {
+        // Statiška feed kopija šiame pačiame repo (GitHub Pages) – CORS neegzistuoja
+        name: 'vietinis feed-cache.xml',
+        run: () => fetchText('feed-cache.xml?ts=' + Date.now(), 8000).then(xmlToPosts)
+    };
 
     // Paskutinis sėkmingai gautas feed, kad ekranas niekada neliktų tuščias
     const FEED_CACHE_KEY = 'signage-fb-feed-cache';
@@ -677,8 +684,8 @@
         return text;
     }
 
-    async function fetchFeed() {
-        for (const strategy of FEED_STRATEGIES) {
+    async function fetchLiveFeed() {
+        for (const strategy of LIVE_FEED_STRATEGIES) {
             try {
                 document.getElementById('loadingSub').textContent = 'Bandoma: ' + strategy.name + '…';
                 const newPosts = await strategy.run();
@@ -690,15 +697,45 @@
                 console.warn('Feed strategy failed (' + strategy.name + '):', e.message);
             }
         }
+        return null;
+    }
+
+    async function fetchLocalFeedFile() {
+        try {
+            document.getElementById('loadingSub').textContent = 'Bandoma: ' + LOCAL_FEED_STRATEGY.name + '…';
+            const newPosts = await LOCAL_FEED_STRATEGY.run();
+            if (newPosts && newPosts.length) {
+                console.log('Feed gautas per:', LOCAL_FEED_STRATEGY.name);
+                return newPosts;
+            }
+        } catch (e) {
+            console.warn('Feed strategy failed (' + LOCAL_FEED_STRATEGY.name + '):', e.message);
+        }
+        return null;
+    }
+
+    async function fetchFeed(options = {}) {
+        // On a fresh device show the same-origin cache immediately, then let
+        // init() refresh from the live feed in the background.
+        if (options.localFirst) {
+            const localFile = await fetchLocalFeedFile();
+            if (localFile) return { posts: localFile, fromLocalFile: true };
+        }
+
+        const live = await fetchLiveFeed();
+        if (live) return { posts: live, fromLocalFile: false };
+
+        const localFile = await fetchLocalFeedFile();
+        if (localFile) return { posts: localFile, fromLocalFile: true };
 
         // Visi šaltiniai nepasiekiami – rodom paskutinį išsaugotą feed
         const cached = readLocalFeedCache();
         if (cached) {
             console.warn('Naudojamas paskutinis išsaugotas feed (visi šaltiniai nepasiekiami)');
-            return cached;
+            return { posts: cached, fromLocalFile: false };
         }
 
-        return null;
+        return { posts: null, fromLocalFile: false };
     }
 
     // Read the last successfully fetched feed from localStorage (dates are
@@ -829,6 +866,10 @@
     let imageTimer = null;
     let scrollAnim = null;
     let postCards = [];
+    let initInFlight = false;
+    let retryTimer = null;
+    let liveRefreshTimer = null;
+    const failedImages = new WeakMap();
 
     // ─── Fit long post content into the visible window ───
     // Posts with long text (e.g. multi-paragraph announcements) would overflow
@@ -963,32 +1004,77 @@
         }, 600);
     }
 
+    function hideCardImage(img, imageArea, counter) {
+        if (img) {
+            img.onload = null;
+            img.onerror = null;
+        }
+        if (imageArea) imageArea.classList.add('hidden');
+        if (counter) counter.classList.remove('visible');
+        clearInterval(imageTimer);
+    }
+
     function showImage(post, card, index) {
-        currentImage = index;
         const img = card.querySelector('.post-image');
         const counter = card.querySelector('.img-counter');
         const imageArea = card.querySelector('.post-image-area');
+        const total = post.images.length;
+
+        if (!total) {
+            currentImage = 0;
+            hideCardImage(img, imageArea, counter);
+            return false;
+        }
+
+        const failed = failedImages.get(post) || new Set();
+        let idx = ((index % total) + total) % total;
+        let skipped = 0;
+        while (skipped < total && failed.has(post.images[idx])) {
+            idx = (idx + 1) % total;
+            skipped++;
+        }
+        if (skipped >= total) {
+            currentImage = 0;
+            hideCardImage(img, imageArea, counter);
+            return false;
+        }
+
+        currentImage = idx;
+        const url = post.images[idx];
+        const token = {};
+        img.dataset.showToken = String(Date.now()) + Math.random();
+        const currentToken = img.dataset.showToken;
 
         img.classList.remove('loaded');
-        img.onload = () => img.classList.add('loaded');
-        img.onerror = () => {
-            if (post.images.length > 1) {
-                post.images.splice(index, 1);
-                if (currentImage >= post.images.length) currentImage = 0;
-                showImage(post, card, currentImage);
-            } else {
-                imageArea.classList.add('hidden');
-                counter.classList.remove('visible');
-            }
+        img.onload = () => {
+            if (img.dataset.showToken !== currentToken) return;
+            img.classList.add('loaded');
         };
-        img.src = post.images[index];
+        img.onerror = () => {
+            if (img.dataset.showToken !== currentToken) return;
+            let set = failedImages.get(post);
+            if (!set) {
+                set = new Set();
+                failedImages.set(post, set);
+            }
+            set.add(url);
+            const workingCount = post.images.filter(u => !set.has(u)).length;
+            if (workingCount === 0) {
+                hideCardImage(img, imageArea, counter);
+                return;
+            }
+            if (workingCount <= 1) clearInterval(imageTimer);
+            showImage(post, card, (idx + 1) % total);
+        };
+        img.src = url;
 
-        if (post.images.length > 1) {
-            counter.textContent = (index + 1) + ' / ' + post.images.length;
+        if (total > 1) {
+            counter.textContent = (idx + 1) + ' / ' + total;
             counter.classList.add('visible');
         } else {
             counter.classList.remove('visible');
         }
+        return true;
     }
 
     function renderPost(index) {
@@ -1002,10 +1088,12 @@
         card.classList.add('active');
 
         if (post.images.length > 0) {
-            showImage(post, card, 0);
+            const showed = showImage(post, card, 0);
+            const failed = failedImages.get(post);
+            const workingCount = post.images.filter(u => !failed || !failed.has(u)).length;
 
             clearInterval(imageTimer);
-            if (post.images.length > 1) {
+            if (showed && workingCount > 1) {
                 imageTimer = setInterval(() => {
                     showImage(post, card, (currentImage + 1) % post.images.length);
                 }, IMAGE_DELAY);
@@ -1030,7 +1118,7 @@
         buildPostCards();
         buildDots();
         advancePost();
-        clearTimeout(postTimer);
+        clearInterval(postTimer);
         postTimer = setInterval(advancePost, POST_DELAY);
     }
 
@@ -1065,73 +1153,96 @@
         currentPost = keepIndex;
         renderPost(keepIndex);
 
-        clearTimeout(postTimer);
         postTimer = setInterval(advancePost, POST_DELAY);
+    }
+
+    function scheduleLiveRefresh() {
+        clearTimeout(liveRefreshTimer);
+        liveRefreshTimer = setTimeout(() => {
+            liveRefreshTimer = null;
+            init();
+        }, 1000);
     }
 
     function showError() {
         document.getElementById('loadingSub').textContent = 'Nepavyko gauti įrašų';
         document.querySelector('.retry-note').textContent = 'Bandoma dar kartą po 60 sekundžių…';
-        setTimeout(init, 60000);
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(() => {
+            retryTimer = null;
+            init();
+        }, 60000);
     }
 
     async function init() {
-        // First load: if a previous feed is saved, show it instantly (viewers
-        // never see the loading screen) while the fresh feed is fetched in the
-        // background – the new content swaps in seamlessly when ready.
-        if (posts.length === 0 && currentPost === -1) {
-            const cached = readLocalFeedCache();
-            if (cached) {
-                posts = cached.slice(0, POST_LIMIT);
-                warmImageCache(posts);
-                console.log('Rodomas išsaugotas feed, kol naujas kraunamas fone');
-                startSlideshow();
+        if (initInFlight) return;
+        initInFlight = true;
+        try {
+            // First load: if a previous feed is saved, show it instantly (viewers
+            // never see the loading screen) while the fresh feed is fetched in the
+            // background – the new content swaps in seamlessly when ready.
+            if (posts.length === 0 && currentPost === -1) {
+                const cached = readLocalFeedCache();
+                if (cached) {
+                    posts = cached.slice(0, POST_LIMIT);
+                    warmImageCache(posts);
+                    console.log('Rodomas išsaugotas feed, kol naujas kraunamas fone');
+                    startSlideshow();
+                }
             }
-        }
 
-        let newPosts = await fetchFeed();
+            const useLocalFirst = posts.length === 0;
+            const feedResult = await fetchFeed({ localFirst: useLocalFirst });
+            let newPosts = feedResult.posts;
 
-        if (!newPosts) {
-            showError();
-            return;
-        }
+            if (!newPosts) {
+                showError();
+                return;
+            }
+            clearTimeout(retryTimer);
+            retryTimer = null;
 
-        newPosts = newPosts.slice(0, POST_LIMIT);
+            newPosts = newPosts.slice(0, POST_LIMIT);
 
-        // Translate all posts from English to Lithuanian
-        document.getElementById('loadingSub').textContent = 'Verčiama į lietuvių kalbą…';
-        newPosts = await Promise.all(newPosts.map(translatePost));
+            // Translate all posts from English to Lithuanian
+            document.getElementById('loadingSub').textContent = 'Verčiama į lietuvių kalbą…';
+            newPosts = await Promise.all(newPosts.map(translatePost));
 
-        if (newPosts.length === 0) {
-            showError();
-            return;
-        }
+            if (newPosts.length === 0) {
+                showError();
+                return;
+            }
 
-        // Save the translated feed so future (re)loads can show it instantly,
-        // and pre-cache the post images in the background as well
-        try { localStorage.setItem(FEED_CACHE_KEY, JSON.stringify(newPosts)); } catch (e) { /* ignore */ }
-        warmImageCache(newPosts);
+            // Save the translated feed so future (re)loads can show it instantly,
+            // and pre-cache the post images in the background as well
+            try { localStorage.setItem(FEED_CACHE_KEY, JSON.stringify(newPosts)); } catch (e) { /* ignore */ }
+            warmImageCache(newPosts);
 
-        // First load – start slideshow
-        if (currentPost === -1 || posts.length === 0) {
+            // First load – start slideshow
+            if (currentPost === -1 || posts.length === 0) {
+                posts = newPosts;
+                clearInterval(postTimer);
+                clearInterval(imageTimer);
+                currentPost = -1;
+                startSlideshow();
+                if (useLocalFirst && feedResult.fromLocalFile) scheduleLiveRefresh();
+                return;
+            }
+
+            // Refresh: compare content signatures; if nothing changed, keep showing
+            // the current posts without any rebuild or visual refresh
+            const changed = newPosts.length !== posts.length ||
+                newPosts.some((p, i) => postSignature(p) !== postSignature(posts[i]));
+
+            if (!changed) return;
+
+            // Content changed – swap seamlessly (old posts stay visible until swap is ready)
             posts = newPosts;
-            clearInterval(postTimer);
-            clearInterval(imageTimer);
-            currentPost = -1;
-            startSlideshow();
-            return;
+            await swapSlideshow();
+            if (useLocalFirst && feedResult.fromLocalFile) scheduleLiveRefresh();
+        } finally {
+            initInFlight = false;
         }
-
-        // Refresh: compare content signatures; if nothing changed, keep showing
-        // the current posts without any rebuild or visual refresh
-        const changed = newPosts.length !== posts.length ||
-            newPosts.some((p, i) => postSignature(p) !== postSignature(posts[i]));
-
-        if (!changed) return;
-
-        // Content changed – swap seamlessly (old posts stay visible until swap is ready)
-        posts = newPosts;
-        await swapSlideshow();
     }
 
     // ─── Signage integration ───
@@ -1141,7 +1252,11 @@
     // translated and image-cached at that point, so the switch is instant and
     // viewers never see the loading screen.
     window.addEventListener('message', (e) => {
-        const msg = e && e.data;
+        if (e.source !== window.parent) return;
+        const currentOrigin = window.location.origin;
+        if (currentOrigin !== 'null' && e.origin !== currentOrigin) return;
+
+        const msg = e.data;
         if (!msg || msg.type !== 'signage-restart') return;
         if (!posts.length) return; // not ready yet – the first render starts at #1 anyway
 
@@ -1150,7 +1265,6 @@
         currentImage = 0;
         currentPost = 0;
         renderPost(0);
-        clearTimeout(postTimer);
         postTimer = setInterval(advancePost, POST_DELAY);
         console.log('Signage: slideshow restarted from post #1');
     });

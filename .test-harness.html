@@ -49,7 +49,7 @@ function check() {
             appHeight: app ? app.offsetHeight : -1,
             containerSize: cont ? cont.offsetWidth + 'x' + cont.offsetHeight : 'MISSING',
             tableSize: table ? Math.round(table.getBoundingClientRect().width) + 'x' + Math.round(table.getBoundingClientRect().height) : 'MISSING',
-            tableZoom: table ? (table.style.zoom || '1') : 'MISSING',
+            tableTransform: table ? (table.style.transform || 'none') : 'MISSING',
             tableFits: (table && cont) ? (Math.round(table.getBoundingClientRect().height) <= cont.offsetHeight + 1) : false,
             viewport: tvDoc.defaultView.innerWidth + 'x' + tvDoc.defaultView.innerHeight,
             bodyPadding: getComputedStyle(tvDoc.body).padding,

@@ -616,7 +616,8 @@
         const iframe = document.getElementById('iframe-facebook');
 
         if (iframe && iframe.contentWindow) {
-            iframe.contentWindow.postMessage({ type: 'signage-restart' }, '*');
+            const targetOrigin = window.location.origin === 'null' ? '*' : window.location.origin;
+            iframe.contentWindow.postMessage({ type: 'signage-restart' }, targetOrigin);
             console.log('🔄 Facebook restarted from post #1 (warm iframe, no reload)');
             return;
         }
